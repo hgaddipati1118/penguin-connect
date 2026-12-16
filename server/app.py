@@ -6119,10 +6119,13 @@ def get_penguinconnect_conversations(
 ):
     conn = get_connection()
     try:
+        # Older clients request WhatsApp before every search. Avoid blocking
+        # that request on Apple Messages discovery or cross-provider previews.
+        whatsapp_only = include_whatsapp and not include_imessage and not include_slack
         result = penguinconnect_list_conversations(
             conn,
-            discover_sources=not fast,
-            hydrate_previews=not fast,
+            discover_sources=not (fast or whatsapp_only),
+            hydrate_previews=not (fast or whatsapp_only),
         )
         if include_imessage:
             penguinconnect_ensure_conversations_discovered(

@@ -1446,7 +1446,10 @@ class AppHttpIntegrationTests(unittest.TestCase):
             app_module,
             "penguinconnect_ensure_whatsapp_conversations_discovered",
             return_value=0,
-        ) as discover_whatsapp, TestClient(app_module.app) as client:
+        ) as discover_whatsapp, mock.patch.object(
+            app_module, "penguinconnect_list_conversations",
+            wraps=app_module.penguinconnect_list_conversations,
+        ) as listing, TestClient(app_module.app) as client:
             response = client.get(
                 "/penguin-connect/conversations?include_whatsapp=true"
             )
@@ -1454,6 +1457,10 @@ class AppHttpIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         discover_whatsapp.assert_called_once()
         self.assertFalse(discover_whatsapp.call_args.kwargs["provision_aliases"])
+        self.assertTrue(listing.called)
+        for call in listing.call_args_list:
+            self.assertFalse(call.kwargs["discover_sources"])
+            self.assertFalse(call.kwargs["hydrate_previews"])
 
     def test_conversations_endpoint_discovers_slack_only_when_requested(self):
         with mock.patch.object(
