@@ -75,6 +75,22 @@ class BrowseSourceTests(unittest.TestCase):
     def tearDown(self):
         os.unlink(self.database.name)
 
+    def test_metadata_search_filters_before_limit_on_both_message_schemas(self):
+        with mock.patch.object(browse_sources, "IMESSAGE_DB", self.database.name):
+            for has_date in (False, True):
+                if has_date:
+                    with sqlite3.connect(self.database.name) as conn:
+                        conn.execute("ALTER TABLE chat_message_join ADD COLUMN message_date INTEGER")
+                        conn.execute("UPDATE chat_message_join SET message_date = (SELECT date FROM message WHERE ROWID = message_id)")
+                result = browse_sources.browse_imessage_chats(
+                    search="5550000001", limit=1, include_previews=False
+                )
+                self.assertEqual(len(result["chats"]), 1)
+                chat = result["chats"][0]
+                self.assertEqual(chat["participants"], ["+15550000001"])
+                self.assertEqual(chat["message_count"], 2)
+                self.assertEqual(chat["last_message_preview"], "")
+
     def test_browse_chats_batches_participants_and_latest_previews(self):
         with mock.patch.object(browse_sources, "IMESSAGE_DB", self.database.name):
             result = browse_sources.browse_imessage_chats(limit=None)

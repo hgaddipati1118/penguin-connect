@@ -247,7 +247,7 @@ def list_apple_messages_chat_routes(chat_key, allowed_services=None):
         conn.close()
 
 
-def browse_imessage_chats(search=None, limit=100):
+def browse_imessage_chats(search=None, limit=100, *, include_previews=True):
     if not os.path.exists(IMESSAGE_DB):
         return {"available": False, "reason": "chat.db not found"}
 
@@ -259,53 +259,76 @@ def browse_imessage_chats(search=None, limit=100):
         room_name_expr = _chat_room_name_expr(conn)
         if limit is not None:
             safe_limit = max(1, min(int(limit or 100), 100000))
-            limit_clause = "LIMIT ?"
-            params.append(safe_limit)
-        cur.execute(
-            f"""
-            WITH message_stats AS (
-                SELECT
-                    cmj.chat_id,
-                    COUNT(DISTINCT cmj.message_id) AS msg_count,
-                    MAX(m.date) AS last_msg_date
-                FROM chat_message_join cmj
-                JOIN message m ON m.ROWID = cmj.message_id
-                GROUP BY cmj.chat_id
-            ),
-            latest_material_messages AS (
-                SELECT
-                    cmj.chat_id,
-                    MAX(m.date) AS latest_message_date,
-                    m.text,
-                    m.attributedBody
-                FROM chat_message_join cmj
-                JOIN message m ON m.ROWID = cmj.message_id
-                WHERE (m.text IS NOT NULL AND m.text != '')
-                   OR m.attributedBody IS NOT NULL
-                GROUP BY cmj.chat_id
+            if not search:
+                limit_clause = "LIMIT ?"
+                params.append(safe_limit)
+        if not include_previews:
+            # Native chat search only uses metadata. Avoid loading message bodies
+            # for every chat, including large attributedBody blobs.
+            columns = {col[1] for col in cur.execute("PRAGMA table_info(chat_message_join)")}
+            date_expr = "cmj.message_date" if "message_date" in columns else "m.date"
+            join = "" if "message_date" in columns else "JOIN message m ON m.ROWID = cmj.message_id"
+            cur.execute(
+                f"""
+                SELECT c.ROWID, c.guid, c.chat_identifier, c.display_name,
+                       {room_name_expr}, c.service_name, COUNT(DISTINCT cmj.message_id),
+                       MAX({date_expr}) AS last_msg_date, NULL, NULL
+                FROM chat c
+                JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+                {join}
+                WHERE c.guid IS NOT NULL AND c.service_name IN ('iMessage', 'SMS', 'RCS')
+                GROUP BY c.ROWID
+                ORDER BY last_msg_date DESC
+                {limit_clause}
+                """,
+                params,
             )
-            SELECT
-                c.ROWID,
-                c.guid,
-                c.chat_identifier,
-                c.display_name,
-                {room_name_expr},
-                c.service_name,
-                stats.msg_count,
-                stats.last_msg_date,
-                latest.text,
-                latest.attributedBody
-            FROM chat c
-            JOIN message_stats stats ON stats.chat_id = c.ROWID
-            LEFT JOIN latest_material_messages latest
-              ON latest.chat_id = c.ROWID
-            WHERE c.guid IS NOT NULL
-              AND c.service_name IN ('iMessage', 'SMS', 'RCS')
-            ORDER BY stats.last_msg_date DESC
-            {limit_clause}
-            """,
-            params,
-        )
+        else:
+            cur.execute(
+                f"""
+                WITH message_stats AS (
+                    SELECT
+                        cmj.chat_id,
+                        COUNT(DISTINCT cmj.message_id) AS msg_count,
+                        MAX(m.date) AS last_msg_date
+                    FROM chat_message_join cmj
+                    JOIN message m ON m.ROWID = cmj.message_id
+                    GROUP BY cmj.chat_id
+                ),
+                latest_material_messages AS (
+                    SELECT
+                        cmj.chat_id,
+                        MAX(m.date) AS latest_message_date,
+                        m.text,
+                        m.attributedBody
+                    FROM chat_message_join cmj
+                    JOIN message m ON m.ROWID = cmj.message_id
+                    WHERE (m.text IS NOT NULL AND m.text != '')
+                       OR m.attributedBody IS NOT NULL
+                    GROUP BY cmj.chat_id
+                )
+                SELECT
+                    c.ROWID,
+                    c.guid,
+                    c.chat_identifier,
+                    c.display_name,
+                    {room_name_expr},
+                    c.service_name,
+                    stats.msg_count,
+                    stats.last_msg_date,
+                    latest.text,
+                    latest.attributedBody
+                FROM chat c
+                JOIN message_stats stats ON stats.chat_id = c.ROWID
+                LEFT JOIN latest_material_messages latest
+                  ON latest.chat_id = c.ROWID
+                WHERE c.guid IS NOT NULL
+                  AND c.service_name IN ('iMessage', 'SMS', 'RCS')
+                ORDER BY stats.last_msg_date DESC
+                {limit_clause}
+                """,
+                params,
+            )
         raw_chats = cur.fetchall()
 
         participants_by_chat = {}
@@ -381,6 +404,8 @@ def browse_imessage_chats(search=None, limit=100):
                     "source_provider": _service_to_provider(service),
                 }
             )
+            if limit is not None and len(chats) >= safe_limit:
+                break
 
         return {"available": True, "chats": chats}
     except Exception as exc:

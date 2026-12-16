@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +32,7 @@ if str(ROOT_DIR / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT_DIR / "scripts"))
 
 import browse_sources
+from whatsapp_desktop_search import search_desktop
 from channels import get_channel_adapter
 from penguin_connect_bluebubbles import BlueBubblesError, load_client as load_bluebubbles_client
 from penguin_connect_mcp_auth import daily_access_code, load_daily_code_secret, load_token
@@ -340,19 +343,43 @@ def search_unified_data(
     clean_query = (query or "").strip()
     safe_limit = max(1, min(limit, 100))
     normalized_provider = (provider or "all").strip().lower()
-    conversations_payload = _api_json("GET", "/penguin-connect/conversations?include_whatsapp=true")
+    # The normal list endpoint discovers chats and hydrates previews on every
+    # request. Use the full cached contact context and query native chats below.
+    message_params = urllib.parse.urlencode(
+        {"query": clean_query, "limit": safe_limit, "view": "all", "refresh_source": "false"}
+    )
+    warnings = []
+
+    def fetch(path):
+        try:
+            return _api_json("GET", path, timeout=15)
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    contact_params = urllib.parse.urlencode({"search": clean_query, "limit": safe_limit, "source": "all"})
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        chat_request = pool.submit(fetch, "/penguin-connect/conversations?fast=true")
+        message_request = pool.submit(fetch, f"/penguin-connect/messages/search?{message_params}")
+        contact_request = pool.submit(fetch, f"/penguin-connect/contacts?{contact_params}")
+        conversations_payload = chat_request.result()
+        messages_payload = message_request.result()
+        contact_payload = contact_request.result()
+    for source, payload in (("chats", conversations_payload), ("messages", messages_payload), ("contacts", contact_payload)):
+        if payload is None:
+            warnings.append(f"Cached {source} unavailable. Search results are incomplete.")
+    contacts = [_contact_summary(c) for c in (contact_payload or {}).get("contacts", [])]
+
+    def matches_provider(item):
+        source = str(item.get("source_provider") or "").lower()
+        if source not in {"apple_messages", "imessage", "sms", "rcs", "whatsapp"}:
+            return False
+        return normalized_provider == "all" or _provider_key(source) == normalized_provider
+
     conversations = [
         conversation
-        for conversation in conversations_payload.get("conversations") or []
-        if _conversation_matches(conversation, clean_query)
-        and (
-            normalized_provider == "all"
-            or _provider_key(str(conversation.get("source_provider") or "")) == normalized_provider
-        )
+        for conversation in (conversations_payload or {}).get("conversations") or []
+        if matches_provider(conversation) and _conversation_matches(conversation, clean_query)
     ][:safe_limit]
-
-    message_params = urllib.parse.urlencode({"query": clean_query, "limit": safe_limit, "view": "all"})
-    messages_payload = _api_json("GET", f"/penguin-connect/messages/search?{message_params}")
     messages = [
         {
             "conversation_id": message.get("conversation_id"),
@@ -363,15 +390,21 @@ def search_unified_data(
             "text": message.get("body_text") or "",
             "timestamp": message.get("message_timestamp") or "",
         }
-        for message in messages_payload.get("messages") or []
-        if normalized_provider == "all"
-        or _provider_key(str(message.get("source_provider") or "")) == normalized_provider
+        for message in (messages_payload or {}).get("messages") or []
+        if matches_provider(message)
     ][:safe_limit]
-    contacts = search_contacts_data(clean_query, safe_limit).get("contacts") or []
 
+    desktop = None
     native: dict[str, Any] = {}
     if include_native_sources and normalized_provider in {"all", "imessage"}:
-        result = browse_sources.browse_imessage_chats(search=clean_query, limit=safe_limit)
+        try:
+            result = browse_sources.browse_imessage_chats(
+                search=clean_query, limit=safe_limit, include_previews=False
+            )
+        except (OSError, sqlite3.Error):
+            result = {}
+        if not result.get("available"):
+            warnings.append("Native Apple Messages chats unavailable.")
         native["imessage"] = [
             {
                 "chat_id": chat.get("chat_id"),
@@ -384,7 +417,15 @@ def search_unified_data(
             for chat in result.get("chats") or []
         ] if result.get("available") else []
     if include_native_sources and normalized_provider in {"all", "whatsapp"}:
-        result = get_channel_adapter("whatsapp").list_conversations(search=clean_query, limit=safe_limit)
+        desktop = search_desktop(clean_query, safe_limit)
+        if desktop is None:
+            warnings.append("WhatsApp Desktop unavailable. Bridge data may be stale.")
+            try:
+                result = get_channel_adapter("whatsapp").list_conversations(search=clean_query, limit=safe_limit)
+            except (OSError, sqlite3.Error):
+                result = {}
+        else:
+            result = {"available": True, "chats": desktop["chats"]}
         native["whatsapp"] = [
             {
                 "chat_id": chat.get("chat_id"),
@@ -403,6 +444,8 @@ def search_unified_data(
         "messages": messages,
         "contacts": contacts,
         "native_sources": native,
+        "warnings": warnings,
+        "whatsapp_desktop_messages": desktop["messages"] if desktop is not None else [],
     }
 
 

@@ -943,5 +943,39 @@ class PenguinConnectRemoteMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, 2)
 
 
+
+class UnifiedSearchTests(unittest.TestCase):
+    def test_cached_search_keeps_contact_matching_and_filters_other_providers(self):
+        m = penguin_connect_mcp
+        for provider in ("imessage", "whatsapp"):
+            chat = {"source_provider": provider, "contact_context": [{"primary_handle": "5550100"}]}
+
+            def lookup(method, path, **kwargs):
+                if "conversations?" in path:
+                    return {"conversations": [chat, dict(chat, source_provider="slack")]}
+                if "messages/search" in path:
+                    return {"messages": [chat, {"source_provider": "slack"}]}
+                return {"contacts": []}
+
+            with self.subTest(provider=provider), mock.patch.object(m, "_api_json", side_effect=lookup) as api:
+                result = m.search_unified_data("5550100", provider=provider, include_native_sources=False)
+                self.assertEqual([item["provider"] for item in result["conversations"]], [provider])
+                self.assertEqual([item["provider"] for item in result["messages"]], [provider])
+                paths = [call.args[1] for call in api.call_args_list]
+                self.assertIn("/penguin-connect/conversations?fast=true", paths)
+                self.assertTrue(any("refresh_source=false" in path for path in paths))
+
+    def test_bridge_timeout_keeps_native_results_and_warns(self):
+        m = penguin_connect_mcp
+        desktop = {"chats": [{"name": "Example"}], "messages": [{"text": "Example"}]}
+        with mock.patch.object(m, "_api_json", side_effect=TimeoutError), mock.patch.object(
+            m, "search_desktop", return_value=desktop
+        ):
+            result = m.search_unified_data("Example", provider="whatsapp")
+        self.assertEqual(result["native_sources"]["whatsapp"][0]["name"], "Example")
+        self.assertEqual(result["whatsapp_desktop_messages"], desktop["messages"])
+        self.assertEqual(len(result["warnings"]), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
